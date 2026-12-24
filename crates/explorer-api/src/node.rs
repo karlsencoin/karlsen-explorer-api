@@ -44,10 +44,28 @@ pub enum NodeError {
     Rpc(String),
 }
 
+/// Largest node reply read by default. Blocks with many transactions exceed tonic's
+/// 4 MiB default.
+const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest UTXO set read for the paged UTXO list: about 235 bytes per entry, so more
+/// than two million UTXOs. The WoolyPooly address outgrew `MAX_REPLY_BYTES` (some
+/// 285,000 UTXOs) in December 2026, and every page of its list answered 503.
+const MAX_UTXO_SET_BYTES: usize = 512 * 1024 * 1024;
+
+/// A set of that size takes longer than an ordinary call; still below nginx's 30 s.
+const UTXO_SET_TIMEOUT: Duration = Duration::from_secs(25);
+
 #[derive(Clone)]
 pub struct NodeClient {
     client: RpcClient<Channel>,
     timeout: Duration,
+}
+
+fn utxo_request(addresses: &[String]) -> Req {
+    Req::GetUtxosByAddressesRequest(GetUtxosByAddressesRequestMessage {
+        addresses: addresses.to_vec(),
+    })
 }
 
 impl NodeClient {
@@ -60,8 +78,7 @@ impl NodeClient {
             .tcp_nodelay(true)
             .connect_lazy();
         Ok(Self {
-            // Blocks with many transactions exceed tonic's 4 MiB default.
-            client: RpcClient::new(channel).max_decoding_message_size(64 * 1024 * 1024),
+            client: RpcClient::new(channel).max_decoding_message_size(MAX_REPLY_BYTES),
             timeout,
         })
     }
@@ -71,7 +88,14 @@ impl NodeClient {
     }
 
     async fn call_with_timeout(&self, payload: Req, limit: Duration) -> Result<Resp, NodeError> {
-        let mut client = self.client.clone();
+        Self::call_on(self.client.clone(), payload, limit).await
+    }
+
+    async fn call_on(
+        mut client: RpcClient<Channel>,
+        payload: Req,
+        limit: Duration,
+    ) -> Result<Resp, NodeError> {
         let fut = async move {
             let (tx, rx) = mpsc::channel(1);
             tx.send(KarlsendRequest {
@@ -248,13 +272,25 @@ impl NodeClient {
         &self,
         addresses: &[String],
     ) -> Result<Vec<RpcUtxosByAddressesEntry>, NodeError> {
-        let reply = self
-            .call(Req::GetUtxosByAddressesRequest(
-                GetUtxosByAddressesRequestMessage {
-                    addresses: addresses.to_vec(),
-                },
-            ))
-            .await?;
+        Self::utxo_entries(self.call(utxo_request(addresses)).await?)
+    }
+
+    /// The whole UTXO set of one address, however large. Only for callers that share and
+    /// cache the result (`utxo_cache`): a pool address is tens of megabytes per call.
+    pub async fn get_utxo_set(
+        &self,
+        address: &str,
+    ) -> Result<Vec<RpcUtxosByAddressesEntry>, NodeError> {
+        let client = self
+            .client
+            .clone()
+            .max_decoding_message_size(MAX_UTXO_SET_BYTES);
+        let limit = self.timeout.max(UTXO_SET_TIMEOUT);
+        let request = utxo_request(&[address.to_string()]);
+        Self::utxo_entries(Self::call_on(client, request, limit).await?)
+    }
+
+    fn utxo_entries(reply: Resp) -> Result<Vec<RpcUtxosByAddressesEntry>, NodeError> {
         let Resp::GetUtxosByAddressesResponse(r) = reply else {
             return Err(NodeError::UnexpectedReply);
         };

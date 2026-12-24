@@ -65,7 +65,14 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::{error::ApiError, routes::addresses::validate, AppState};
+use crate::{
+    error::ApiError,
+    routes::{
+        address_transactions::{begin_index_order, count, from_oldest, page_ids, DEEP_OFFSET},
+        addresses::validate,
+    },
+    AppState,
+};
 
 const MAX_LINKS: usize = 100;
 /// Co-input addresses kept per chain (they are listed and merged into history).
@@ -688,6 +695,7 @@ pub struct WalletHistoryEntry {
     hash: String,
     block_time: i64,
     /// Chain addresses this transaction touches (prefixed).
+    #[sqlx(skip)]
     addresses: Vec<String>,
     /// The wallet address the money went to: the one receiving the largest
     /// amount in this transaction (the new change address on a hop). Falls
@@ -734,34 +742,48 @@ pub struct WalletHistory {
     transactions: Vec<WalletHistoryEntry>,
 }
 
+/// One page of a wallet with several addresses, counted from the newest (`DESC`) or the
+/// oldest (`ASC`) transaction, with the wallet addresses each transaction touches.
+///
+/// Per address only the first (offset + limit) rows are read, in the order of
+/// idx_at_address_block_time. The page is always inside their union, and so is every
+/// address row of its transactions.
+macro_rules! wallet_page_sql {
+    ($dir:literal, $tie:literal) => {
+        concat!(
+            "WITH near AS (
+                 SELECT m.address, x.transaction_id, x.block_time
+                 FROM   unnest($1::text[]) AS m(address)
+                 CROSS  JOIN LATERAL (
+                            SELECT a.transaction_id, a.block_time
+                            FROM   addresses_transactions a
+                            WHERE  a.address = m.address
+                            -- No NULLS clause: it would no longer match the index
+                            -- and sort every row of a pool address.
+                            ORDER  BY a.block_time ",
+            $dir,
+            "
+                            LIMIT  $2 + $3
+                        ) AS x
+             )
+             SELECT transaction_id, array_agg(DISTINCT address)
+             FROM   near
+             GROUP  BY transaction_id
+             ORDER  BY max(block_time) ",
+            $dir,
+            ", transaction_id ",
+            $tie,
+            "
+             LIMIT  $2 OFFSET $3"
+        )
+    };
+}
+
 const WALLET_HISTORY_SQL: &str = "
-WITH newest AS (
-    -- Per address, only the newest (offset + limit) rows, read from the
-    -- (address, block_time) index. The page is always inside their union, so
-    -- a pool address with millions of transactions costs one index range scan.
-    SELECT m.address, x.transaction_id, x.block_time
-    FROM   unnest($1::text[]) AS m(address)
-    CROSS  JOIN LATERAL (
-               SELECT a.transaction_id, a.block_time
-               FROM   addresses_transactions a
-               WHERE  a.address = m.address
-               -- Must match idx_at_address_block_time (address, block_time
-               -- DESC), whose DESC means NULLS FIRST; NULLS LAST would sort all
-               -- 15 M rows of a pool address.
-               ORDER  BY a.block_time DESC
-               LIMIT  $2 + $3
-           ) AS x
-),
-page AS (
-    SELECT transaction_id, max(block_time) AS block_time
-    FROM   newest
-    GROUP  BY transaction_id
-    ORDER  BY max(block_time) DESC NULLS LAST, transaction_id
-    LIMIT  $2 OFFSET $3
-),
-txs AS (
+WITH txs AS (
     SELECT t.transaction_id, t.hash, t.block_time, t.inputs, t.outputs
-    FROM   page p JOIN transactions t ON t.transaction_id = p.transaction_id
+    FROM   transactions t
+    WHERE  t.transaction_id = ANY($2)
 ),
 received AS (
     SELECT x.transaction_id, sum((o).amount) AS v
@@ -819,18 +841,10 @@ ext_out AS (
     FROM   txs x CROSS JOIN LATERAL unnest(x.outputs) AS o
     WHERE  NOT ((o).script_public_key_address = ANY($1))
     GROUP  BY 1, 2
-),
-touched AS (
-    -- Every chain address a page transaction touches is among that address's
-    -- newest rows already read above.
-    SELECT n.transaction_id, array_agg(DISTINCT n.address) AS addrs
-    FROM   newest n JOIN page p ON p.transaction_id = n.transaction_id
-    GROUP  BY n.transaction_id
 )
 SELECT encode(x.transaction_id, 'hex')               AS transaction_id,
        COALESCE(encode(x.hash, 'hex'), '')           AS hash,
        COALESCE(x.block_time, 0)                     AS block_time,
-       COALESCE(tc.addrs, '{}')                      AS addresses,
        mn.address                                    AS main_address,
        cp.address                                    AS counterparty_address,
        COALESCE(cp.n, 0)                             AS counterparty_count,
@@ -843,7 +857,6 @@ SELECT encode(x.transaction_id, 'hex')               AS transaction_id,
 FROM   txs x
 LEFT   JOIN received r ON r.transaction_id = x.transaction_id
 LEFT   JOIN sent     s ON s.transaction_id = x.transaction_id
-LEFT   JOIN touched tc ON tc.transaction_id = x.transaction_id
 LEFT   JOIN main     mn ON mn.transaction_id = x.transaction_id
 LEFT   JOIN LATERAL (
            -- Money in: who sent it. Money out (or a hop): who received it.
@@ -859,6 +872,69 @@ LEFT   JOIN LATERAL (
            LIMIT  1
        ) cp ON true
 ORDER  BY x.block_time DESC NULLS LAST, x.transaction_id";
+
+/// Transactions of the whole wallet, cached like the count of a single address.
+async fn wallet_total(state: &AppState, members: &[String]) -> Result<i64, ApiError> {
+    if let [only] = members {
+        return Ok(count(state, only).await?.0);
+    }
+    let (db, addresses) = (state.db.clone(), members.to_vec());
+    let (n, _) = state
+        .tx_counts
+        .get_or_load(&members.join(","), || async move {
+            let (n,): (i64,) = sqlx::query_as(
+                "SELECT count(DISTINCT transaction_id) FROM addresses_transactions
+                 WHERE address = ANY($1)",
+            )
+            .bind(&addresses)
+            .fetch_one(&db)
+            .await?;
+            Ok::<_, ApiError>(n)
+        })
+        .await?;
+    Ok(n)
+}
+
+/// The transactions of one page and the wallet addresses each of them touches. Like
+/// `page_ids`, deep pages are read from the nearer end of the history.
+async fn wallet_page(
+    state: &AppState,
+    members: &[String],
+    total: i64,
+    limit: i64,
+    offset: i64,
+) -> Result<HashMap<Vec<u8>, Vec<String>>, ApiError> {
+    if let [only] = members {
+        let page = page_ids(state, only, limit, offset).await?;
+        return Ok(page
+            .into_iter()
+            .map(|(id, _)| (id, vec![only.clone()]))
+            .collect());
+    }
+    if offset < DEEP_OFFSET {
+        let rows: Vec<(Vec<u8>, Vec<String>)> = sqlx::query_as(wallet_page_sql!("DESC", "ASC"))
+            .bind(members)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await?;
+        return Ok(rows.into_iter().collect());
+    }
+    let (sql, limit, offset) = match from_oldest(total, limit, offset) {
+        None => return Ok(HashMap::new()),
+        Some((take, skip)) if skip < offset => (wallet_page_sql!("ASC", "DESC"), take, skip),
+        Some(_) => (wallet_page_sql!("DESC", "ASC"), limit, offset),
+    };
+    let mut tx = begin_index_order(&state.db).await?;
+    let rows: Vec<(Vec<u8>, Vec<String>)> = sqlx::query_as(sql)
+        .bind(members)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows.into_iter().collect())
+}
 
 pub async fn wallet_history(
     State(state): State<AppState>,
@@ -881,31 +957,7 @@ pub async fn wallet_history(
         .chain(chain.co_input_addresses.iter().map(|c| stored(&c.address)))
         .collect();
 
-    let total = if members.len() == 1 {
-        // A lone address: reuse the per-address count cache.
-        let (db, key) = (state.db.clone(), members[0].clone());
-        state
-            .tx_counts
-            .get_or_load(&members[0], || async move {
-                let (n,): (i64,) = sqlx::query_as(
-                    "SELECT count(*) FROM addresses_transactions WHERE address = $1",
-                )
-                .bind(&key)
-                .fetch_one(&db)
-                .await?;
-                Ok::<_, ApiError>(n)
-            })
-            .await?
-            .0
-    } else {
-        let (n,): (i64,) = sqlx::query_as(
-            "SELECT count(DISTINCT transaction_id) FROM addresses_transactions WHERE address = ANY($1)",
-        )
-        .bind(&members)
-        .fetch_one(&state.db)
-        .await?;
-        n
-    };
+    let total = wallet_total(&state, &members).await?;
 
     // The balances table may store addresses with or without the prefix.
     let with_prefix: Vec<String> = members.iter().map(|a| prefixed(a)).collect();
@@ -944,13 +996,18 @@ pub async fn wallet_history(
         .map(|f| f.balance_sompi)
         .sum();
 
+    let mut touched = wallet_page(&state, &members, total, limit, offset).await?;
+    let ids: Vec<Vec<u8>> = touched.keys().cloned().collect();
     let mut transactions: Vec<WalletHistoryEntry> = sqlx::query_as(WALLET_HISTORY_SQL)
         .bind(&members)
-        .bind(limit)
-        .bind(offset)
+        .bind(&ids)
         .fetch_all(&state.db)
         .await?;
     for t in &mut transactions {
+        t.addresses = hex::decode(&t.transaction_id)
+            .ok()
+            .and_then(|id| touched.remove(&id))
+            .unwrap_or_default();
         for a in &mut t.addresses {
             *a = prefixed(a);
         }

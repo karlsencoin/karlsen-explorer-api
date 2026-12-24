@@ -785,3 +785,39 @@ async fn utxos_paged_newest_first_with_totals() {
         422
     );
 }
+
+/// A pool address whose UTXO set is larger than the 64 MiB an ordinary reply may have.
+#[tokio::test]
+async fn utxo_paging_reads_a_set_over_64_mib() {
+    const N: u32 = 340_000;
+    let mut node = MockNode::default();
+    node.utxos = (0..N)
+        .map(|i| RpcUtxosByAddressesEntry {
+            address: A1.to_string(),
+            outpoint: Some(RpcOutpoint {
+                transaction_id: format!("{i:064x}"),
+                index: 0,
+            }),
+            utxo_entry: Some(RpcUtxoEntry {
+                amount: 1_844_825_321,
+                script_public_key: Some(RpcScriptPublicKey {
+                    version: 0,
+                    script_public_key: format!("20{}ac", "ab".repeat(32)),
+                }),
+                block_daa_score: u64::from(i),
+                is_coinbase: true,
+            }),
+        })
+        .collect();
+    let app = app_with_mock(node).await;
+    let r = request(
+        &app,
+        &format!("/addresses/{A1}/utxos?limit=50&offset={}", N - 10),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.headers["x-total-count"], N.to_string().as_str());
+    let page: Vec<Value> = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(page.len(), 10);
+    assert_eq!(page[9]["utxoEntry"]["blockDaaScore"], "0");
+}

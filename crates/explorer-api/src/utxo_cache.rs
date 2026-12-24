@@ -2,8 +2,8 @@
 //! form of `GET /addresses/{address}/utxos`.
 //!
 //! The node returns the whole set on every call; for the pool address that is
-//! ~215k entries. Without a cache every page would rescan the UTXO index. Entries
-//! live `ttl` (default 15 s): fresh enough for an explorer, and at most `capacity`
+//! 300k entries and more. Without a cache every page would rescan the UTXO index. Entries
+//! live `ttl` (default 15 s) from the moment the set arrived: fresh enough for an explorer, and at most `capacity`
 //! addresses are kept so memory stays bounded. Concurrent requests for the same
 //! address share one node call.
 
@@ -20,9 +20,24 @@ use crate::node::proto::RpcUtxosByAddressesEntry;
 
 type Set = Arc<Vec<RpcUtxosByAddressesEntry>>;
 
+/// A slot whose fetch has not finished after this long is given up (the caller may have
+/// disconnected). Longer than the node call may take.
+const PENDING: Duration = Duration::from_secs(60);
+
 struct Slot {
     created: Instant,
-    cell: Arc<OnceCell<Set>>,
+    /// The set and the time it arrived. Counting the TTL from the start of the fetch
+    /// would let a slow, large set expire before anyone could page through it.
+    cell: Arc<OnceCell<(Set, Instant)>>,
+}
+
+impl Slot {
+    fn is_live(&self, now: Instant, ttl: Duration) -> bool {
+        match self.cell.get() {
+            Some((_, arrived)) => now.duration_since(*arrived) < ttl,
+            None => now.duration_since(self.created) < PENDING,
+        }
+    }
 }
 
 pub struct UtxoCache {
@@ -54,7 +69,7 @@ impl UtxoCache {
         let cell = {
             let mut slots = self.slots.lock().expect("utxo cache lock");
             let now = Instant::now();
-            slots.retain(|_, s| now.duration_since(s.created) < self.ttl);
+            slots.retain(|_, s| s.is_live(now, self.ttl));
             if !slots.contains_key(address) && slots.len() >= self.capacity {
                 if let Some(oldest) = slots
                     .iter()
@@ -73,8 +88,8 @@ impl UtxoCache {
                 .cell
                 .clone()
         };
-        let set = cell
-            .get_or_try_init(|| async { fetch().await.map(Arc::new) })
+        let (set, _) = cell
+            .get_or_try_init(|| async { Ok((Arc::new(fetch().await?), Instant::now())) })
             .await?;
         Ok(set.clone())
     }
@@ -99,6 +114,20 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         cache.get_or_fetch("a", fetch).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ttl_counts_from_the_arrival_of_the_set() {
+        let cache = UtxoCache::new(Duration::from_millis(100), 4);
+        let calls = AtomicUsize::new(0);
+        let slow = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok::<_, ()>(vec![RpcUtxosByAddressesEntry::default()])
+        };
+        cache.get_or_fetch("a", slow).await.unwrap();
+        cache.get_or_fetch("a", slow).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

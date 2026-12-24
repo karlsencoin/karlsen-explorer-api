@@ -22,7 +22,7 @@ pub const MAX_LIMIT: i64 = 500;
 /// From this offset on, a page is read from whichever end of the address's history is
 /// closer. `OFFSET n` walks n index rows, so the last page of the pool address (20 M
 /// rows) ran into the statement timeout and answered 503.
-const DEEP_OFFSET: i64 = 10_000;
+pub(crate) const DEEP_OFFSET: i64 = 10_000;
 
 /// The mapping table stores addresses without the `karlsen:` prefix.
 fn stored_address(address: &str) -> &str {
@@ -56,7 +56,7 @@ pub struct FullTxQuery {
 
 /// Where a page sits when counted from the oldest row: `(limit, offset)` for an
 /// ascending scan, or `None` when the page starts past the end.
-fn from_oldest(total: i64, limit: i64, offset: i64) -> Option<(i64, i64)> {
+pub(crate) fn from_oldest(total: i64, limit: i64, offset: i64) -> Option<(i64, i64)> {
     let left = total - offset;
     (left > 0).then(|| {
         let take = limit.min(left);
@@ -66,7 +66,7 @@ fn from_oldest(total: i64, limit: i64, offset: i64) -> Option<(i64, i64)> {
 
 /// Rows of `addresses_transactions` for `address`, cached (see `count_cache`), with the
 /// seconds the count stays fresh.
-async fn count(state: &AppState, stored: &str) -> Result<(i64, u64), ApiError> {
+pub(crate) async fn count(state: &AppState, stored: &str) -> Result<(i64, u64), ApiError> {
     let (db, key) = (state.db.clone(), stored.to_string());
     state
         .tx_counts
@@ -81,7 +81,7 @@ async fn count(state: &AppState, stored: &str) -> Result<(i64, u64), ApiError> {
         .await
 }
 
-type PageRow = (Vec<u8>, Option<i64>);
+pub(crate) type PageRow = (Vec<u8>, Option<i64>);
 
 /// One page of an address's rows in `block_time` order `$dir`.
 ///
@@ -108,9 +108,24 @@ macro_rules! page_sql {
     };
 }
 
+/// A transaction in which the planner reads rows in index order instead of collecting
+/// and sorting them.
+pub(crate) async fn begin_index_order(
+    db: &sqlx::PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "SELECT set_config('enable_sort', 'off', true),
+                set_config('enable_bitmapscan', 'off', true)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
+}
+
 /// The transactions of one page, counted from the newest row. The set matters, not its
 /// order: `transactions::load` sorts.
-async fn page_ids(
+pub(crate) async fn page_ids(
     state: &AppState,
     stored: &str,
     limit: i64,
@@ -132,13 +147,7 @@ async fn page_ids(
     // average it would rather collect and sort every row of the address (gigabytes of
     // temporary files for a pool), so only the ordered index scan is left to it. The
     // settings end with the transaction.
-    let mut tx = state.db.begin().await?;
-    sqlx::query(
-        "SELECT set_config('enable_sort', 'off', true),
-                set_config('enable_bitmapscan', 'off', true)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    let mut tx = begin_index_order(&state.db).await?;
     let rows = sqlx::query_as(sql)
         .bind(stored)
         .bind(limit)

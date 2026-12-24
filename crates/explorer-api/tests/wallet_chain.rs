@@ -666,3 +666,51 @@ async fn certain_and_likely_members() {
 
     db.teardown().await;
 }
+
+/// Deep pages of the merged history hold the rows a newest-first list has there, for a
+/// lone address (a pool) and for a wallet of several addresses.
+#[tokio::test]
+async fn deep_wallet_pages_are_read_from_the_oldest_end() {
+    let Some(db) = setup().await else {
+        eprintln!("TEST_DATABASE_URL not set: skipping");
+        return;
+    };
+    const N: i64 = 25_010;
+    const POOL: &str = "qpeusc8tcamvap7sfu6gkpa24jhmhvnv9s56ew4r2yrhyx42wp22609y5q4p0";
+    let fill = |addr: &str, first: i64, tag: &str| {
+        format!(
+            "INSERT INTO addresses_transactions (address, transaction_id, block_time)
+             SELECT '{addr}', decode('{tag}' || lpad(to_hex(i), 62, '0'), 'hex'), i * 1000
+             FROM generate_series({first}, {N}) AS i;
+             INSERT INTO transactions (transaction_id, subnetwork_id, block_time)
+             SELECT decode('{tag}' || lpad(to_hex(i), 62, '0'), 'hex'), 1, i * 1000
+             FROM generate_series({first}, {N}) AS i;"
+        )
+    };
+    sqlx::raw_sql(&fill(POOL, 1, "aa"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let app = db.app();
+    for offset in [0, 9_999, 10_000, 12_525, 25_000, N] {
+        let (s, v) = get(
+            &app,
+            &format!("/addresses/karlsen:{POOL}/wallet-history?limit=25&offset={offset}"),
+        )
+        .await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(v["total"], N);
+        let rows = v["transactions"].as_array().unwrap();
+        let got: Vec<i64> = rows
+            .iter()
+            .map(|t| t["block_time"].as_i64().unwrap() / 1000)
+            .collect();
+        let newest = N - offset;
+        let want: Vec<i64> = ((newest - 24).max(1)..=newest).rev().collect();
+        assert_eq!(got, want, "offset {offset}");
+        assert!(rows
+            .iter()
+            .all(|t| t["addresses"] == serde_json::json!([format!("karlsen:{POOL}")])));
+    }
+    db.teardown().await;
+}

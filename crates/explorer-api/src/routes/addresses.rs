@@ -166,6 +166,17 @@ pub struct UtxoPage {
     offset: usize,
 }
 
+/// Newest first, then by outpoint. Borrows the id: a pool has hundreds of thousands of
+/// entries, each compared many times.
+fn utxo_order(e: &RpcUtxosByAddressesEntry) -> (std::cmp::Reverse<u64>, &str, u32) {
+    let daa = e.utxo_entry.as_ref().map_or(0, |u| u.block_daa_score);
+    let (tx, idx) = e
+        .outpoint
+        .as_ref()
+        .map_or(("", 0), |o| (o.transaction_id.as_str(), o.index));
+    (std::cmp::Reverse(daa), tx, idx)
+}
+
 /// `GET /addresses/{address}/utxos`
 ///
 /// With `limit` (1..=500) and `offset`: newest first (block DAA score descending,
@@ -202,22 +213,12 @@ pub async fn get_utxos(
         .utxo_cache
         .get_or_fetch(&address, || async {
             let mut entries: Vec<_> = node(&state)?
-                .get_utxos_by_addresses(std::slice::from_ref(&address))
+                .get_utxo_set(&address)
                 .await?
                 .into_iter()
                 .filter(|e| e.address == address)
                 .collect();
-            entries.sort_by(|a, b| {
-                let key = |e: &RpcUtxosByAddressesEntry| {
-                    let daa = e.utxo_entry.as_ref().map_or(0, |u| u.block_daa_score);
-                    let (tx, idx) = e
-                        .outpoint
-                        .as_ref()
-                        .map_or((String::new(), 0), |o| (o.transaction_id.clone(), o.index));
-                    (std::cmp::Reverse(daa), tx, idx)
-                };
-                key(a).cmp(&key(b))
-            });
+            entries.sort_unstable_by(|a, b| utxo_order(a).cmp(&utxo_order(b)));
             Ok::<_, ApiError>(entries)
         })
         .await?;
