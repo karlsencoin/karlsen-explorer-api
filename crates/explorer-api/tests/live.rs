@@ -13,11 +13,11 @@ use std::{
 };
 
 use axum::{body::Body, http::Request};
-use common::{dead_pool, request};
+use common::{dead_pool, request, setup};
 use http_body_util::BodyExt;
 use karlsen_explorer_api::{
     address::address_to_script,
-    live::{live_block, LiveConfig, LiveHub},
+    live::{live_block, load_transfers, LiveConfig, LiveHub, LiveTransfer, LiveTx},
     node::{
         proto::{
             karlsend_request::Payload as Req,
@@ -163,6 +163,7 @@ fn fast_config() -> LiveConfig {
     LiveConfig {
         batch_interval: Duration::from_millis(20),
         recent_blocks: 5,
+        recent_transfers: 3,
         idle_timeout: Duration::from_secs(30),
         max_clients: 2,
     }
@@ -292,4 +293,104 @@ async fn recent_returns_the_snapshot_as_json() {
     assert_eq!(r.status, 200);
     let v: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(v["blocks"][0]["txs"][0]["to"], ADDR);
+}
+
+fn transfer_ids(hub: &LiveHub) -> Vec<String> {
+    snapshot(hub)["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            t["id"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches('0')
+                .to_string()
+        })
+        .collect()
+}
+
+fn stored_transfer(id: u64) -> LiveTransfer {
+    LiveTransfer {
+        block_hash: "cc".repeat(32),
+        timestamp: 1,
+        tx: LiveTx {
+            id: format!("{id:064x}"),
+            amount: "5".into(),
+            to: ADDR.into(),
+            outputs: 1,
+            coinbase: false,
+        },
+    }
+}
+
+#[test]
+fn transfers_outlive_their_blocks() {
+    let hub = LiveHub::new(fast_config());
+    let hex = |n: u64| format!("{:x}", n + 1_000);
+    hub.publish(vec![live_block(block(1)), live_block(block(1))]);
+    assert_eq!(transfer_ids(&hub), [hex(1)], "one entry per transaction");
+
+    // 20 blocks with only a coinbase push block 1 out of the 5 kept blocks.
+    for n in 2..22 {
+        let mut b = block(n);
+        b.transactions.truncate(1);
+        hub.publish(vec![live_block(b)]);
+    }
+    let s = snapshot(&hub);
+    assert_eq!(s["blocks"].as_array().unwrap().len(), 5);
+    assert_eq!(transfer_ids(&hub), [hex(1)]);
+    assert_eq!(s["transfers"][0]["to"], ADDR);
+    assert_eq!(s["transfers"][0]["coinbase"], false);
+    assert_eq!(
+        s["transfers"][0]["blockHash"],
+        format!("{:064x}", 0xb10c_0001u64)
+    );
+
+    // Stored ones go in front (3 kept in this configuration); known ones are skipped.
+    hub.seed_transfers(vec![
+        stored_transfer(1),
+        stored_transfer(2),
+        stored_transfer(3),
+        stored_transfer(1_001),
+    ]);
+    assert_eq!(transfer_ids(&hub), ["2".to_string(), "3".into(), hex(1)]);
+    hub.publish(vec![live_block(block(30))]);
+    assert_eq!(transfer_ids(&hub), ["3".to_string(), hex(1), hex(30)]);
+}
+
+#[tokio::test]
+async fn stored_transfers_skip_coinbases_and_old_rows() {
+    let Some(db) = setup().await else {
+        eprintln!("TEST_DATABASE_URL not set: skipping");
+        return;
+    };
+    let script = hex::encode(address_to_script(ADDR).unwrap());
+    // id, subnetwork (1 = coinbase, 2 = native), age in minutes
+    let mut sql = String::new();
+    for (id, subnetwork, age) in [
+        ("a1", 2, 30),
+        ("a2", 1, 20),
+        ("a3", 2, 10),
+        ("a4", 2, 2_000),
+    ] {
+        sql += &format!(
+            "INSERT INTO transactions (transaction_id, subnetwork_id, block_time, outputs) VALUES
+               (decode(repeat('{id}', 32), 'hex'), {subnetwork},
+                (extract(epoch FROM now()) * 1000)::bigint - {age} * 60000,
+                ARRAY[ROW(0, 7, decode('{script}', 'hex'), 'x')::transactions_outputs,
+                      ROW(1, 5, decode('{script}', 'hex'), 'x')::transactions_outputs]);
+             INSERT INTO blocks_transactions (block_hash, transaction_id) VALUES
+               (decode(repeat('bb', 32), 'hex'), decode(repeat('{id}', 32), 'hex'));"
+        );
+    }
+    sqlx::raw_sql(&sql).execute(&db.pool).await.unwrap();
+    let t = load_transfers(&db.pool, 10).await.unwrap();
+    let ids: Vec<&str> = t.iter().map(|t| &t.tx.id[..2]).collect();
+    assert_eq!(ids, ["a1", "a3"], "oldest first");
+    assert_eq!(t[0].tx.amount, "12");
+    assert_eq!(t[0].tx.outputs, 2);
+    assert_eq!(t[0].tx.to, ADDR);
+    assert_eq!(t[0].block_hash, "bb".repeat(32));
+    db.teardown().await;
 }

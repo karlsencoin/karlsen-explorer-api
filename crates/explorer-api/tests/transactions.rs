@@ -133,6 +133,51 @@ async fn full_resolution_adds_the_spent_output() {
     db.teardown().await;
 }
 
+/// Pages far from the newest row are read from the oldest end; they must hold exactly
+/// the rows a plain newest-first scan has there.
+#[tokio::test]
+async fn deep_pages_are_read_from_the_oldest_end() {
+    let db = db_or_skip!();
+    const N: i64 = 25_010;
+    // Rows 1..=N, one per second; the seed's two rows of this address are removed.
+    sqlx::raw_sql(&format!(
+        "DELETE FROM addresses_transactions;
+         INSERT INTO addresses_transactions (address, transaction_id, block_time)
+         SELECT '{bare}', decode(lpad(to_hex(i), 64, '0'), 'hex'), i * 1000
+         FROM generate_series(1, {N}) AS i;
+         INSERT INTO transactions (transaction_id, subnetwork_id, block_time)
+         SELECT decode(lpad(to_hex(i), 64, '0'), 'hex'), 1, i * 1000
+         FROM generate_series(1, {N}) AS i",
+        bare = ADDR.trim_start_matches("karlsen:"),
+    ))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let app = db.app();
+    // Offsets around the switch, around the middle, the last page and past the end.
+    for offset in [0, 9_999, 10_000, 12_500, 12_525, 20_000, 25_000, N, N + 50] {
+        let r = request(
+            &app,
+            &format!(
+                "/addresses/{ADDR}/full-transactions?limit=25&offset={offset}&fields=block_time"
+            ),
+        )
+        .await;
+        assert_eq!(r.status, 200, "offset {offset}: {}", r.json());
+        let got: Vec<i64> = r
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["block_time"].as_i64().unwrap() / 1000)
+            .collect();
+        let newest = N - offset;
+        let want: Vec<i64> = ((newest - 24).max(1)..=newest).rev().collect();
+        assert_eq!(got, want, "offset {offset}");
+    }
+    db.teardown().await;
+}
+
 #[tokio::test]
 async fn transactions_count() {
     let db = db_or_skip!();

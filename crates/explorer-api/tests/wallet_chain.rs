@@ -179,6 +179,32 @@ async fn chain_and_merged_history() {
         ]
     );
 
+    // Whether a chain block accepted the transaction is reported per row.
+    let accepted = |v: &serde_json::Value| -> Vec<bool> {
+        v["transactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["is_accepted"].as_bool().unwrap())
+            .collect()
+    };
+    assert_eq!(accepted(&v), vec![false; 4]);
+    sqlx::query(
+        "INSERT INTO transactions_acceptances (transaction_id, block_hash)
+         VALUES (decode($1, 'hex'), decode(repeat('aa', 32), 'hex'))",
+    )
+    .bind(TX2)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (_, v) = get(
+        &app,
+        &format!("/addresses/karlsen:{B}/wallet-history?limit=10"),
+    )
+    .await;
+    assert_eq!(accepted(&v), vec![false, true, false, false]);
+    assert_eq!(v["transactions"][1]["is_coinbase"], false);
+
     // Paging.
     let (_, v) = get(
         &app,

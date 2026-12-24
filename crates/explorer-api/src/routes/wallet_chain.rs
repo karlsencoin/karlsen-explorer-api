@@ -703,6 +703,10 @@ pub struct WalletHistoryEntry {
     /// Net effect on the wallet as a whole: moves between its own addresses
     /// cancel out, so a change hop shows only the amount that left the wallet.
     net_sompi: i64,
+    /// False for a transaction no chain block has accepted: it moved no coins. Mostly
+    /// coinbases of blocks outside the selected chain, which are never paid.
+    is_accepted: bool,
+    is_coinbase: bool,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -832,7 +836,10 @@ SELECT encode(x.transaction_id, 'hex')               AS transaction_id,
        COALESCE(cp.n, 0)                             AS counterparty_count,
        COALESCE(r.v, 0)::bigint                      AS received_sompi,
        COALESCE(s.v, 0)::bigint                      AS sent_sompi,
-       (COALESCE(r.v, 0) - COALESCE(s.v, 0))::bigint AS net_sompi
+       (COALESCE(r.v, 0) - COALESCE(s.v, 0))::bigint AS net_sompi,
+       EXISTS (SELECT 1 FROM transactions_acceptances ta
+               WHERE  ta.transaction_id = x.transaction_id) AS is_accepted,
+       COALESCE(cardinality(x.inputs), 0) = 0        AS is_coinbase
 FROM   txs x
 LEFT   JOIN received r ON r.transaction_id = x.transaction_id
 LEFT   JOIN sent     s ON s.transaction_id = x.transaction_id

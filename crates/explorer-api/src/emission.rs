@@ -3,7 +3,16 @@
 //! `consensus/src/processes/coinbase.rs`).
 
 pub const DEFLATIONARY_PHASE_DAA_SCORE: u64 = 15_519_600;
-pub const CRESCENDO_ACTIVATION_DAA_SCORE: u64 = 108_554_145;
+/// DAA score at which the network switches from 1 to 10 BPS. Not scheduled on
+/// Karlsen mainnet: same value as `MAINNET_PARAMS.crescendo_activation` in
+/// rusty-karlsen (`consensus/core/src/config/params.rs`). It must change here in the
+/// same release as in the node.
+///
+/// Until 0.1.3 this was 108_554_145, Kaspa mainnet's activation score
+/// (`MAINNET_CRESCENDO_BS` in kaspa-rest-server, inherited through rest-v2). Karlsen
+/// reaches that score in April 2027, when the API would have reported a tenth of the
+/// real block reward.
+pub const CRESCENDO_ACTIVATION_DAA_SCORE: u64 = u64::MAX - 1;
 const BPS_BEFORE_CRESCENDO: u64 = 1;
 const BPS_AFTER_CRESCENDO: u64 = 10;
 const SECONDS_PER_MONTH: u64 = 2_629_800;
@@ -168,6 +177,36 @@ mod tests {
         let r = block_reward(93_266_377);
         assert_eq!(r.current, 19.51236555);
         assert_eq!(r.next, 18.97285061);
+    }
+
+    #[test]
+    fn kaspa_crescendo_score_changes_nothing() {
+        // Kaspa mainnet's activation score; month 35 of the schedule starts before it.
+        const KASPA_CRESCENDO: u64 = 108_554_145;
+        for daa in [
+            KASPA_CRESCENDO - 1,
+            KASPA_CRESCENDO,
+            KASPA_CRESCENDO + 1_000,
+        ] {
+            let r = block_reward(daa);
+            assert_eq!(r.current, 16.49095876);
+            assert_eq!(r.next, 16.03498542);
+            assert_eq!(r.daa_next_halving, 110_192_400);
+        }
+    }
+
+    #[test]
+    fn whole_schedule_follows_the_node_table() {
+        // rusty-karlsen `calc_block_subsidy` with the fork inactive: one table entry
+        // per 2,629,800 DAA, the last entry (0) from then on.
+        for (m, sompi) in SUBSIDY_BY_MONTH_TABLE.iter().enumerate() {
+            let start = DEFLATIONARY_PHASE_DAA_SCORE + m as u64 * SECONDS_PER_MONTH;
+            for daa in [start, start + SECONDS_PER_MONTH - 1] {
+                let want = *sompi as f64 / SOMPI_PER_KLS as f64;
+                assert_eq!(block_reward(daa).current, want, "month {m}");
+            }
+        }
+        assert_eq!(block_reward(u64::MAX / 2).current, 0.0);
     }
 
     #[test]

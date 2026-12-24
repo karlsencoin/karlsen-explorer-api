@@ -102,7 +102,7 @@ legacy responses in `tests/fixtures/golden-*.json`.
 | `GET /info/blockdag`, `/info/network` | node |
 | `GET /info/hashrate` | `difficulty × 2 × BPS / 1e12` (TH/s), `stringOnly` |
 | `GET /info/coinsupply`, `/coinsupply/circulating`, `/coinsupply/total` | node; plain text for the last two, `in_billion` |
-| `GET /info/blockreward`, `/info/halving` | Karlsen emission table (`src/emission.rs`), `stringOnly`, `field` |
+| `GET /info/blockreward`, `/info/halving` | Karlsen emission table (`src/emission.rs`); 10 BPS (Crescendo) is not scheduled, as in rusty-karlsen; `stringOnly`, `field` |
 | `GET /info/karlsend` | node; P2P id only as SHA-256 |
 | `GET /info/price`, `/info/market-data` | KarlsenX KLS/USDT ticker (x.karlsencoin.org), cached 60 s; last good value if it fails, 503 if none |
 | `GET /info/mempool` | new (not in legacy): pending transactions from karlsend `getMempoolEntries`, highest fee first; `count` is the full size, at most 100 listed |
@@ -114,5 +114,5 @@ legacy responses in `tests/fixtures/golden-*.json`.
 | `GET /analytics/addresses/top`, `/range`, `/total`, `/distribution` | `balances` table; rich list with 24h trend from `top_balance_snapshots`; equal balances ordered by address |
 | `GET /analytics/addresses/distribution-summary` | tier counts and balances with 1d / 7d deltas from `distribution_snapshots` |
 | `GET /analytics/addresses/{address}/history` | received / sent / net per transaction, newest first; `limit` 1..200 |
-| `GET /live/stream` | new: Server-Sent Events. `snapshot` (recent blocks) on connect, then `blocks` batches; `lagged` if a client fell behind. One shared karlsend `BlockAdded` subscription for all clients; 503 above `LIVE_MAX_CLIENTS` |
+| `GET /live/stream` | new: Server-Sent Events. `snapshot` (recent blocks, and up to `LIVE_RECENT_TRANSFERS` recent non-coinbase transactions as `transfers`) on connect, then `blocks` batches; `lagged` if a client fell behind. One shared karlsend `BlockAdded` subscription for all clients; 503 above `LIVE_MAX_CLIENTS` |
 | `GET /live/recent` | new: the same snapshot as JSON; `X-Live-Connected` tells whether the node subscription is up |

@@ -1,8 +1,9 @@
 //! `GET /live/stream` (Server-Sent Events) and `GET /live/recent` (JSON).
 //!
 //! Stream protocol:
-//! - `event: snapshot` once on connect, `{"blocks":[...]}` with recent blocks, oldest first;
-//! - `event: blocks` for every batch of new blocks, same shape;
+//! - `event: snapshot` once on connect, `{"blocks":[...],"transfers":[...]}`: recent
+//!   blocks and recent non-coinbase transactions, both oldest first;
+//! - `event: blocks` for every batch of new blocks, `{"blocks":[...]}`;
 //! - `event: lagged` when the client fell behind and batches were dropped; the
 //!   client should keep going (the next batch follows) or reconnect for a fresh snapshot.
 //!

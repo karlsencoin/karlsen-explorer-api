@@ -17,6 +17,7 @@ use std::{
 };
 
 use serde::Serialize;
+use sqlx::PgPool;
 use tokio::sync::broadcast;
 
 use crate::{
@@ -36,6 +37,9 @@ pub struct LiveConfig {
     pub batch_interval: Duration,
     /// Blocks kept for the snapshot a new client receives first.
     pub recent_blocks: usize,
+    /// Non-coinbase transactions kept for the snapshot. Kept apart from the blocks: on
+    /// a quiet network 50 blocks (under a minute) rarely hold one.
+    pub recent_transfers: usize,
     /// Reconnect when the node has sent nothing for this long.
     pub idle_timeout: Duration,
     /// Upper bound on concurrent stream clients.
@@ -47,6 +51,7 @@ impl Default for LiveConfig {
         Self {
             batch_interval: Duration::from_millis(250),
             recent_blocks: 50,
+            recent_transfers: 50,
             idle_timeout: Duration::from_secs(60),
             max_clients: 500,
         }
@@ -60,6 +65,8 @@ impl LiveConfig {
         Self {
             batch_interval: num("LIVE_BATCH_MS").map_or(d.batch_interval, Duration::from_millis),
             recent_blocks: num("LIVE_RECENT_BLOCKS").map_or(d.recent_blocks, |v| v as usize),
+            recent_transfers: num("LIVE_RECENT_TRANSFERS")
+                .map_or(d.recent_transfers, |v| v as usize),
             idle_timeout: num("LIVE_IDLE_TIMEOUT_S").map_or(d.idle_timeout, Duration::from_secs),
             max_clients: num("LIVE_MAX_CLIENTS").map_or(d.max_clients, |v| v as usize),
         }
@@ -88,6 +95,17 @@ pub struct LiveBlock {
     pub daa_score: String,
     pub tx_count: usize,
     pub txs: Vec<LiveTx>,
+}
+
+/// A non-coinbase transaction with the block it was first seen in.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveTransfer {
+    pub block_hash: String,
+    /// Block timestamp, unix milliseconds.
+    pub timestamp: i64,
+    #[serde(flatten)]
+    pub tx: LiveTx,
 }
 
 fn live_tx(t: RpcTransaction) -> LiveTx {
@@ -132,10 +150,30 @@ struct Batch<'a> {
     blocks: &'a [LiveBlock],
 }
 
+/// What a new client receives first: a batch plus the newest transfers.
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    blocks: &'a VecDeque<LiveBlock>,
+    transfers: &'a VecDeque<LiveTransfer>,
+}
+
+/// Newest last, both.
+#[derive(Default)]
+struct Recent {
+    blocks: VecDeque<LiveBlock>,
+    transfers: VecDeque<LiveTransfer>,
+}
+
+impl Recent {
+    fn knows_transfer(&self, id: &str) -> bool {
+        self.transfers.iter().any(|t| t.tx.id == id)
+    }
+}
+
 pub struct LiveHub {
     config: LiveConfig,
     tx: broadcast::Sender<Arc<str>>,
-    recent: Mutex<VecDeque<LiveBlock>>,
+    recent: Mutex<Recent>,
     connected: AtomicBool,
 }
 
@@ -144,7 +182,7 @@ impl LiveHub {
         // Capacity in batches: ~16 s of history at 250 ms before a slow client lags.
         let (tx, _) = broadcast::channel(64);
         Arc::new(Self {
-            recent: Mutex::new(VecDeque::with_capacity(config.recent_blocks)),
+            recent: Mutex::default(),
             config,
             tx,
             connected: AtomicBool::new(false),
@@ -174,12 +212,28 @@ impl LiveHub {
         self.connected.load(Ordering::Relaxed)
     }
 
-    /// Recent blocks, newest last, serialized as a batch.
+    /// Recent blocks and transfers, newest last.
     pub fn snapshot_json(&self) -> String {
         let recent = self.recent.lock().expect("live recent lock");
-        let blocks: Vec<LiveBlock> = recent.iter().cloned().collect();
-        serde_json::to_string(&Batch { blocks: &blocks })
-            .unwrap_or_else(|_| "{\"blocks\":[]}".into())
+        serde_json::to_string(&Snapshot {
+            blocks: &recent.blocks,
+            transfers: &recent.transfers,
+        })
+        .unwrap_or_else(|_| "{\"blocks\":[],\"transfers\":[]}".into())
+    }
+
+    /// Puts `older` (oldest first) in front of the transfers already seen live, as far
+    /// as there is room.
+    pub fn seed_transfers(&self, older: Vec<LiveTransfer>) {
+        let mut recent = self.recent.lock().expect("live recent lock");
+        for t in older.into_iter().rev() {
+            if recent.transfers.len() >= self.config.recent_transfers {
+                break;
+            }
+            if !recent.knows_transfer(&t.tx.id) {
+                recent.transfers.push_front(t);
+            }
+        }
     }
 
     /// Records a batch and fans it out. Public so tests can drive the hub without a node.
@@ -190,10 +244,24 @@ impl LiveHub {
         {
             let mut recent = self.recent.lock().expect("live recent lock");
             for b in &blocks {
-                if recent.len() == self.config.recent_blocks {
-                    recent.pop_front();
+                for tx in b.txs.iter().filter(|t| !t.coinbase) {
+                    // Parallel blocks often carry the same transaction.
+                    if recent.knows_transfer(&tx.id) {
+                        continue;
+                    }
+                    recent.transfers.push_back(LiveTransfer {
+                        block_hash: b.hash.clone(),
+                        timestamp: b.timestamp,
+                        tx: tx.clone(),
+                    });
+                    if recent.transfers.len() > self.config.recent_transfers {
+                        recent.transfers.pop_front();
+                    }
                 }
-                recent.push_back(b.clone());
+                if recent.blocks.len() == self.config.recent_blocks {
+                    recent.blocks.pop_front();
+                }
+                recent.blocks.push_back(b.clone());
             }
         }
         if let Ok(json) = serde_json::to_string(&Batch { blocks: &blocks }) {
@@ -205,6 +273,77 @@ impl LiveHub {
     pub fn set_connected(&self, v: bool) {
         self.connected.store(v, Ordering::Relaxed);
     }
+}
+
+/// How far back [`load_transfers`] looks, so a quiet network cannot turn it into a scan
+/// of the whole table.
+const SEED_WINDOW: Duration = Duration::from_secs(24 * 3600);
+
+/// The newest non-coinbase transactions from the database, oldest first. Run once at
+/// start, so the list is not empty after every restart.
+pub async fn load_transfers(db: &PgPool, limit: usize) -> Result<Vec<LiveTransfer>, sqlx::Error> {
+    type Row = (
+        Vec<u8>,
+        i64,
+        Option<i64>,
+        Option<Vec<u8>>,
+        Option<i32>,
+        Option<Vec<u8>>,
+    );
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_sub(SEED_WINDOW)
+        .as_millis() as i64;
+    let rows: Vec<Row> = sqlx::query_as(
+        r#"SELECT t.transaction_id, t.block_time,
+                  (SELECT sum(o.amount)::bigint FROM unnest(t.outputs) AS o),
+                  (SELECT o.script_public_key FROM unnest(t.outputs) AS o
+                   ORDER BY o."index" LIMIT 1),
+                  cardinality(t.outputs),
+                  (SELECT bt.block_hash FROM blocks_transactions bt
+                   WHERE bt.transaction_id = t.transaction_id LIMIT 1)
+           FROM transactions t
+           WHERE t.block_time > $1
+             AND t.subnetwork_id <> ALL (ARRAY(SELECT s.id FROM subnetworks s
+                                               WHERE s.subnetwork_id LIKE '01%'))
+           ORDER BY t.block_time DESC
+           LIMIT $2"#,
+    )
+    .bind(since)
+    .bind(limit as i64)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .rev()
+        .map(|(id, time, amount, script, outputs, block)| LiveTransfer {
+            block_hash: block.map(hex::encode).unwrap_or_default(),
+            timestamp: time,
+            tx: LiveTx {
+                id: hex::encode(id),
+                amount: amount.unwrap_or_default().to_string(),
+                to: script
+                    .and_then(|s| script_to_address(MAINNET_PREFIX, &s))
+                    .unwrap_or_default(),
+                outputs: outputs.unwrap_or_default() as usize,
+                coinbase: false,
+            },
+        })
+        .collect())
+}
+
+/// Fills the transfer list from the database in the background.
+pub fn spawn_seed(hub: Arc<LiveHub>, db: PgPool) {
+    tokio::spawn(async move {
+        match load_transfers(&db, hub.config.recent_transfers).await {
+            Ok(t) => {
+                tracing::info!(count = t.len(), "live: recent transfers loaded");
+                hub.seed_transfers(t);
+            }
+            Err(e) => tracing::warn!(error = %e, "live: cannot load recent transfers"),
+        }
+    });
 }
 
 async fn run(hub: Arc<LiveHub>, node: NodeClient) {
