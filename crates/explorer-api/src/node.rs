@@ -48,10 +48,11 @@ pub enum NodeError {
 /// 4 MiB default.
 const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Largest UTXO set read for the paged UTXO list: about 235 bytes per entry, so more
-/// than two million UTXOs. The WoolyPooly address outgrew `MAX_REPLY_BYTES` (some
-/// 285,000 UTXOs) in December 2026, and every page of its list answered 503.
-const MAX_UTXO_SET_BYTES: usize = 512 * 1024 * 1024;
+/// Largest UTXO set read for the paged UTXO list: about 235 bytes per entry, so some
+/// 1.1 million UTXOs. The set is held in memory, so this also bounds RAM use. The
+/// WoolyPooly address outgrew `MAX_REPLY_BYTES` (some 285,000 UTXOs) in December 2026,
+/// and every page of its list answered 503.
+const MAX_UTXO_SET_BYTES: usize = 256 * 1024 * 1024;
 
 /// A set of that size takes longer than an ordinary call; still below nginx's 30 s.
 const UTXO_SET_TIMEOUT: Duration = Duration::from_secs(25);
