@@ -106,7 +106,7 @@ legacy responses in `tests/fixtures/golden-*.json`.
 | `GET /info/karlsend` | node; P2P id only as SHA-256 |
 | `GET /info/price`, `/info/market-data` | KarlsenX KLS/USDT ticker (x.karlsencoin.org), cached 60 s; last good value if it fails, 503 if none |
 | `GET /info/mempool` | new (not in legacy): pending transactions from karlsend `getMempoolEntries`, highest fee first; `count` is the full size, at most 100 listed |
-| `GET /info/dag-window` | database; newest `limit` (1..1000, default 200) blocks, or blocks after `since_daa` (ascending, `no-store`) |
+| `GET /info/dag-window` | database; newest `limit` (1..1000, default 200) blocks, or blocks after `since_daa` (ascending, `no-store`). `details=true` (limit max 300): `parents` from the block header instead of selected parent + merge set, plus `timestamp`, `txCount` and `miner` |
 | `GET /info/miners/top`, `/info/miners/network`, `/info/miners/address/{address}` | KGI reward tracker SQLite (`KGI_TRACKER_DB`), opened read-only; `limit`, `recent_hours`, `hours` |
 | `GET /info/miners/pool-payouts` | new: who the pools paid in the last 7 days, read from the chain (`src/pool_payouts.rs`); addresses shortened, `complete` is false while the window is still being read after a start |
 | `GET /info/nodes`, `/info/peers/geo`, `/info/seeder-nodes` | KGI scanner files (`discovered_nodes.json`, `seeder_history.json`, `geo_cache.json`) + `peer_geo` history (7-day window) + `node_history.db` inbound streaks, all read-only; IPs masked to /16 |

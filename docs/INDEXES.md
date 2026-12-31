@@ -10,6 +10,7 @@ sequential scan of a multi-GB table.
 | `blocks` | `idx_blocks_daa_score (daa_score DESC)` | `/info/dag-window` (both forms, plus an incremental sort on `hash`) |
 | `addresses_transactions` | `idx_at_address_block_time (address, block_time DESC)` | `/addresses/{a}/full-transactions` (backwards for pages closer to the oldest row), wallet chain and history |
 | `transactions` | `transactions_block_time_idx (block_time DESC)` | recent transfers for `/live/*`, once at start, last 24 h only |
+| `block_parent`, `blocks_transactions`, `transactions` | their primary keys | `/info/dag-window?details=true`, one lookup per block |
 | `blocks` | `blocks_blue_score_idx (blue_score)` | blue-score lookups |
 
 ## Rules

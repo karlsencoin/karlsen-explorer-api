@@ -9,16 +9,24 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use std::collections::HashMap;
 
-use crate::{error::ApiError, AppState};
+use crate::{error::ApiError, miner::parse_coinbase_payload, AppState};
 
 const DEFAULT_LIMIT: i64 = 200;
 const MAX_LIMIT: i64 = 1000;
+/// `details` reads the parents and the coinbase of every block, so it is capped lower.
+const MAX_DETAIL_LIMIT: i64 = 300;
+const COINBASE_SUBNETWORK: &str = "0100000000000000000000000000000000000000";
 
 #[derive(Debug, Deserialize)]
 pub struct DagWindowQuery {
     limit: Option<i64>,
     since_daa: Option<i64>,
+    /// `true`: real parents plus `timestamp`, `txCount` and `miner` for every block.
+    #[serde(default)]
+    details: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -28,6 +36,8 @@ pub struct DagWindowBlock {
     daa_score: i64,
     #[serde(rename = "blueScore")]
     blue_score: i64,
+    /// Selected parent plus the merge set (legacy). With `details` the parents from
+    /// the block header: a merge set also holds blocks reached only through others.
     parents: Vec<String>,
     /// Always `null`: legacy never filled it in.
     #[serde(rename = "isChainBlock")]
@@ -38,6 +48,77 @@ pub struct DagWindowBlock {
     merge_set_blues_hashes: Vec<String>,
     #[serde(rename = "mergeSetRedsHashes")]
     merge_set_reds_hashes: Vec<String>,
+    #[serde(flatten)]
+    details: Option<Details>,
+}
+
+#[derive(Debug, Serialize)]
+struct Details {
+    /// Block time in milliseconds.
+    timestamp: Option<i64>,
+    /// Transactions including the coinbase; `null` while the indexer has not stored
+    /// them yet (a stored block always has at least one).
+    #[serde(rename = "txCount")]
+    tx_count: Option<i64>,
+    /// Address in the coinbase payload.
+    miner: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct DetailRow {
+    hash: Vec<u8>,
+    time: Option<i64>,
+    parents: Vec<Vec<u8>>,
+    tx_count: i64,
+    coinbase: Option<Vec<u8>>,
+}
+
+/// Parents, transaction count and coinbase payload of the given blocks. Every part is
+/// a correlated subquery on a primary key, so the planner cannot turn it into a scan
+/// of `block_parent`, `blocks_transactions` or `transactions` (docs/INDEXES.md).
+async fn load_details(
+    db: &PgPool,
+    hashes: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, DetailRow>, sqlx::Error> {
+    let coinbase_ids: Vec<i32> =
+        sqlx::query_scalar("SELECT id FROM subnetworks WHERE subnetwork_id = $1")
+            .bind(COINBASE_SUBNETWORK)
+            .fetch_all(db)
+            .await?;
+    let rows: Vec<DetailRow> = sqlx::query_as(
+        r#"SELECT q.hash,
+                  (SELECT b."timestamp" FROM blocks b WHERE b.hash = q.hash) AS time,
+                  ARRAY(SELECT p.parent_hash FROM block_parent p
+                        WHERE p.block_hash = q.hash ORDER BY p.parent_hash) AS parents,
+                  (SELECT count(*) FROM blocks_transactions x
+                   WHERE x.block_hash = q.hash) AS tx_count,
+                  (SELECT t.payload FROM blocks_transactions x
+                   JOIN transactions t ON t.transaction_id = x.transaction_id
+                   WHERE x.block_hash = q.hash AND t.subnetwork_id = ANY($2)
+                   LIMIT 1) AS coinbase
+           FROM unnest($1::bytea[]) AS q(hash)"#,
+    )
+    .bind(hashes)
+    .bind(&coinbase_ids)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.hash.clone(), r)).collect())
+}
+
+fn add_details(block: &mut DagWindowBlock, d: &DetailRow) {
+    if !d.parents.is_empty() {
+        let real: Vec<String> = d.parents.iter().map(hex::encode).collect();
+        block.parents = parents(&block.selected_parent_hash, &real, &[]);
+    }
+    block.details = Some(Details {
+        timestamp: d.time,
+        tx_count: (d.tx_count > 0).then_some(d.tx_count),
+        miner: d
+            .coinbase
+            .as_deref()
+            .and_then(parse_coinbase_payload)
+            .map(|(address, _)| address),
+    });
 }
 
 #[derive(Debug, Serialize)]
@@ -89,6 +170,7 @@ fn block_model(r: Row) -> DagWindowBlock {
         selected_parent_hash: selected,
         merge_set_blues_hashes: blues,
         merge_set_reds_hashes: reds,
+        details: None,
     }
 }
 
@@ -100,6 +182,11 @@ pub async fn dag_window(
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(ApiError::Validation(format!(
             "limit must be between 1 and {MAX_LIMIT}"
+        )));
+    }
+    if q.details && limit > MAX_DETAIL_LIMIT {
+        return Err(ApiError::Validation(format!(
+            "limit must be at most {MAX_DETAIL_LIMIT} with details"
         )));
     }
     if q.since_daa.is_some_and(|d| d < 0) {
@@ -139,7 +226,16 @@ pub async fn dag_window(
         }
     };
 
-    let blocks: Vec<DagWindowBlock> = rows.into_iter().map(block_model).collect();
+    let hashes: Vec<Vec<u8>> = rows.iter().map(|r| r.hash.clone()).collect();
+    let mut blocks: Vec<DagWindowBlock> = rows.into_iter().map(block_model).collect();
+    if q.details && !hashes.is_empty() {
+        let details = load_details(&state.db, &hashes).await?;
+        for (block, hash) in blocks.iter_mut().zip(&hashes) {
+            if let Some(d) = details.get(hash) {
+                add_details(block, d);
+            }
+        }
+    }
     let body = DagWindow {
         count: blocks.len(),
         newest_daa: blocks.iter().map(|b| b.daa_score).max(),

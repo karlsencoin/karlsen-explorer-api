@@ -312,6 +312,15 @@
        "type": "integer"
       },
       "description": "Only blocks after this DAA score"
+     },
+     {
+      "name": "details",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "boolean"
+      },
+      "description": "Real parents plus timestamp, txCount and miner for every block (limit at most 300)"
      }
     ]
    }
