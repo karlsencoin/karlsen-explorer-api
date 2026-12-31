@@ -12,6 +12,7 @@ pub mod live;
 pub mod market;
 pub mod miner;
 pub mod node;
+pub mod pool_payouts;
 pub mod pyfloat;
 pub mod response_cache;
 pub mod routes;

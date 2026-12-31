@@ -84,6 +84,7 @@ pub fn router(state: AppState) -> Router {
         .route("/info/dag-window", get(dag_window::dag_window))
         .route("/info/miners/top", get(miners::miners_top))
         .route("/info/miners/network", get(miners::miners_network))
+        .route("/info/miners/pool-payouts", get(miners::pool_payouts))
         .route("/info/miners/address/{address}", get(miners::miner_detail))
         .route("/info/nodes", get(peers::nodes))
         .route("/info/peers/geo", get(peers::peers_geo))

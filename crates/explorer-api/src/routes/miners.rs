@@ -693,3 +693,181 @@ pub async fn miner_detail(
         .await?,
     ))
 }
+
+// ---- GET /info/miners/pool-payouts ----
+
+/// Addresses that found blocks under a pool's name since `since_ms`. The name
+/// is the tracker's newest software label and ends with "(pool)".
+pub(crate) fn pool_addresses(since_ms: i64) -> Result<Vec<crate::pool_payouts::Pool>, ApiError> {
+    let conn = open(db_path())?;
+    let addrs: Vec<String> = query(
+        &conn,
+        "SELECT DISTINCT address FROM miner_software \
+         WHERE last_seen_ms >= ? AND software LIKE '%(pool)' ORDER BY address",
+        &[Value::Integer(since_ms)],
+    )?
+    .iter()
+    .filter_map(|r| get(r, "address").text().map(str::to_string))
+    .collect();
+    let sw = software_map(&conn, &addrs);
+    Ok(addrs
+        .into_iter()
+        .filter_map(|address| {
+            let name = sw.get(&address)?.software.text()?.to_string();
+            name.ends_with("(pool)")
+                .then_some(crate::pool_payouts::Pool { address, name })
+        })
+        .collect())
+}
+
+/// Recipients listed per pool; the rest is only counted.
+const MAX_RECIPIENTS: usize = 100;
+
+/// `qph4kqtrtn…hhmddf86`. The full address is deliberately not returned: it is
+/// public on the chain, but a ready-made list of who earns what is not needed.
+fn short_address(address: &str) -> String {
+    let a = address.split_once(':').map_or(address, |(_, rest)| rest);
+    if a.len() <= 20 || !a.is_ascii() {
+        return a.to_string();
+    }
+    format!("{}…{}", &a[..10], &a[a.len() - 8..])
+}
+
+#[derive(Debug, Serialize)]
+struct PayoutMiner {
+    address: String,
+    kls: PyFloat,
+    share: PyFloat,
+    payments: u32,
+    last_payment_ms: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct PayoutPool {
+    address: String,
+    name: String,
+    /// False: the pool's own addresses could not be told apart, nothing listed.
+    reliable: bool,
+    recipients: usize,
+    paid_kls: PyFloat,
+    /// Last 24 h, to compare what the pool paid with what it earned.
+    day_paid_kls: PyFloat,
+    day_earned_kls: Option<PyFloat>,
+    miners: Vec<PayoutMiner>,
+}
+
+#[derive(Debug, Serialize)]
+struct Payouts {
+    /// False until the first day of transactions has been read after a start.
+    ready: bool,
+    /// The whole window has been read.
+    complete: bool,
+    window_days: i64,
+    from_ms: Option<i64>,
+    updated_ms: Option<i64>,
+    /// Distinct addresses paid by any pool.
+    recipients: usize,
+    pools: Vec<PayoutPool>,
+}
+
+fn payouts_body(
+    s: Option<&crate::pool_payouts::Summary>,
+    day: Option<HashMap<String, i64>>,
+) -> Payouts {
+    let kls = |sompi: i64| PyFloat(sompi as f64 / SOMPI_PER_KLS);
+    let pools = s.map(|s| s.pools.as_slice()).unwrap_or_default();
+    let distinct: std::collections::HashSet<&str> = pools
+        .iter()
+        .flat_map(|p| p.recipients.iter().map(|r| &*r.address))
+        .collect();
+    Payouts {
+        ready: s.is_some(),
+        complete: s.is_some_and(|s| s.complete),
+        window_days: crate::pool_payouts::WINDOW_DAYS,
+        from_ms: s.map(|s| s.from_ms),
+        updated_ms: s.map(|s| s.updated_ms),
+        recipients: distinct.len(),
+        pools: pools
+            .iter()
+            .map(|p| PayoutPool {
+                address: p.pool.address.clone(),
+                name: p.pool.name.clone(),
+                reliable: p.reliable,
+                recipients: p.recipients.len(),
+                paid_kls: kls(p.total_sompi),
+                day_paid_kls: kls(p.day_sompi),
+                day_earned_kls: day_kls(&day, &p.pool.address),
+                miners: p
+                    .recipients
+                    .iter()
+                    .take(MAX_RECIPIENTS)
+                    .map(|r| PayoutMiner {
+                        address: short_address(&r.address),
+                        kls: kls(r.sompi),
+                        share: PyFloat(r.sompi as f64 / p.total_sompi.max(1) as f64),
+                        payments: r.payments,
+                        last_payment_ms: r.last_ms,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+pub async fn pool_payouts() -> Result<Response, ApiError> {
+    let s = crate::pool_payouts::summary();
+    Ok(json_response(to_json(&payouts_body(
+        s.as_deref(),
+        crate::day_rewards::day_totals(),
+    ))?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pool_payouts::{Pool, PoolPayouts, Recipient, Summary};
+
+    #[test]
+    fn payouts_shorten_addresses_and_keep_shares() {
+        let full = "karlsen:qph4kqtrtng4eu5tq9f2ezq0yxctwgj8xfgx7n2j3uc58amr72cyvhhmddf86";
+        let r = |a: &str, sompi| Recipient {
+            address: a.into(),
+            sompi,
+            payments: 2,
+            last_ms: 7,
+        };
+        let s = Summary {
+            updated_ms: 9,
+            from_ms: 1,
+            complete: false,
+            pools: vec![PoolPayouts {
+                pool: Pool {
+                    address: "karlsen:qpool".into(),
+                    name: "acme (pool)".into(),
+                },
+                recipients: vec![r(full, 300_000_000), r("karlsen:q2", 100_000_000)],
+                total_sompi: 400_000_000,
+                day_sompi: 100_000_000,
+                reliable: true,
+            }],
+        };
+        let day = HashMap::from([("karlsen:qpool".to_string(), 200_000_000)]);
+        let json = to_json(&payouts_body(Some(&s), Some(day))).unwrap();
+        assert!(!json.contains(full));
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["ready"], true);
+        assert_eq!(v["complete"], false);
+        assert_eq!(v["recipients"], 2);
+        let p = &v["pools"][0];
+        assert_eq!(p["miners"][0]["address"], "qph4kqtrtn…hhmddf86");
+        assert_eq!(p["miners"][0]["share"], 0.75);
+        assert_eq!(p["paid_kls"], 4.0);
+        assert_eq!(p["day_paid_kls"], 1.0);
+        assert_eq!(p["day_earned_kls"], 2.0);
+
+        let empty: serde_json::Value =
+            serde_json::from_str(&to_json(&payouts_body(None, None)).unwrap()).unwrap();
+        assert_eq!(empty["ready"], false);
+        assert_eq!(empty["pools"], serde_json::json!([]));
+    }
+}

@@ -108,6 +108,7 @@ legacy responses in `tests/fixtures/golden-*.json`.
 | `GET /info/mempool` | new (not in legacy): pending transactions from karlsend `getMempoolEntries`, highest fee first; `count` is the full size, at most 100 listed |
 | `GET /info/dag-window` | database; newest `limit` (1..1000, default 200) blocks, or blocks after `since_daa` (ascending, `no-store`) |
 | `GET /info/miners/top`, `/info/miners/network`, `/info/miners/address/{address}` | KGI reward tracker SQLite (`KGI_TRACKER_DB`), opened read-only; `limit`, `recent_hours`, `hours` |
+| `GET /info/miners/pool-payouts` | new: who the pools paid in the last 7 days, read from the chain (`src/pool_payouts.rs`); addresses shortened, `complete` is false while the window is still being read after a start |
 | `GET /info/nodes`, `/info/peers/geo`, `/info/seeder-nodes` | KGI scanner files (`discovered_nodes.json`, `seeder_history.json`, `geo_cache.json`) + `peer_geo` history (7-day window) + `node_history.db` inbound streaks, all read-only; IPs masked to /16 |
 | `GET /admin/seed-candidates` | full IPs for the operator; `X-KGI-Admin` must equal `KGI_ADMIN_TOKEN` (404 when unset) |
 | `GET /blocks` | karlsend `getBlocks` from `lowHash`; `includeBlocks`, `includeTransactions`; `extra` is `null`, empty lists on node failure (as legacy) |

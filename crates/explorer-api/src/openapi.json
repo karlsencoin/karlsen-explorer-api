@@ -1091,6 +1091,22 @@
     }
    }
   },
+  "/info/miners/pool-payouts": {
+   "get": {
+    "tags": [
+     "Karlsen miners & nodes"
+    ],
+    "summary": "Get the addresses paid by mining pools (last 7 days, shortened)",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {}
+      }
+     }
+    }
+   }
+  },
   "/info/miners/address/{address}": {
    "get": {
     "tags": [
