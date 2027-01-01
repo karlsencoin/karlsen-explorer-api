@@ -11,6 +11,9 @@
 //!      are controlled by the same keys (common-input rule), so each pool is
 //!      followed as a wallet: every address reachable that way from the address
 //!      that finds the blocks. Payments inside the wallet are not payouts.
+//!      Some pools (Miningcore) send the change of every payment to a brand-new
+//!      address instead. Until that change is spent next to a known address it
+//!      looks like a miner that was paid once, see `fresh_change`.
 //!   2. Some miners are paid once a day or less, so one day is too short. The
 //!      window is seven days.
 //!
@@ -45,6 +48,9 @@ const MAX_TXS: usize = 600_000;
 /// A pool wallet has a handful of addresses. More means the common-input rule
 /// ran into something else, and the result would be wrong.
 const MAX_WALLET: usize = 500;
+/// One payment that looks like it has fresh change may just be a new miner.
+/// A pool whose wallet works that way does it all the time.
+const MIN_FRESH_CHANGE: usize = 3;
 
 type Addr = Arc<str>;
 
@@ -138,11 +144,36 @@ fn wallet_of(
     Some(wallet)
 }
 
+/// The address that received the change of a payment, if the payment looks like
+/// change went to a brand-new address: it is the last of several outputs, it
+/// was paid nowhere else in the window, and nothing returned to the wallet.
+///
+/// A new miner's first payment can look the same. It is then missing until its
+/// second payment, which is better than counting every payment as a new miner.
+fn fresh_change<'a>(
+    tx: &'a Tx,
+    wallet: &HashSet<Addr>,
+    paid_in: &HashMap<&str, u32>,
+) -> Option<&'a Addr> {
+    let (last, _) = tx.outputs.last()?;
+    let paid_others = tx.outputs.iter().any(|(a, _)| a != last);
+    let returned = tx.outputs.iter().any(|(a, _)| wallet.contains(a));
+    (paid_others && !returned && paid_in.get(&**last) == Some(&1)).then_some(last)
+}
+
 pub fn analyse(txs: &HashMap<Vec<u8>, Tx>, pools: &[Pool], now: i64) -> Vec<PoolPayouts> {
     let mut by_sender: HashMap<Addr, Vec<&Tx>> = HashMap::new();
     for tx in txs.values() {
         for s in &tx.senders {
             by_sender.entry(s.clone()).or_default().push(tx);
+        }
+    }
+    // In how many transactions each address was paid, by anybody.
+    let mut paid_in: HashMap<&str, u32> = HashMap::new();
+    for tx in txs.values() {
+        let to: HashSet<&str> = tx.outputs.iter().map(|(a, _)| &**a).collect();
+        for a in to {
+            *paid_in.entry(a).or_default() += 1;
         }
     }
     pools
@@ -161,14 +192,23 @@ pub fn analyse(txs: &HashMap<Vec<u8>, Tx>, pools: &[Pool], now: i64) -> Vec<Pool
             let (mut total_sompi, mut day_sompi) = (0, 0);
             // All senders of a wallet transaction are in the wallet, so taking
             // it from its first sender counts it exactly once.
-            let own = wallet
+            let own: Vec<&Tx> = wallet
                 .iter()
                 .filter_map(|a| by_sender.get(a).map(|t| (a, t)))
-                .flat_map(|(a, t)| t.iter().filter(move |tx| tx.senders.first() == Some(a)));
+                .flat_map(|(a, t)| t.iter().filter(move |tx| tx.senders.first() == Some(a)))
+                .copied()
+                .collect();
+            let mut change: HashSet<&Addr> = own
+                .iter()
+                .filter_map(|tx| fresh_change(tx, &wallet, &paid_in))
+                .collect();
+            if change.len() < MIN_FRESH_CHANGE {
+                change.clear();
+            }
             for tx in own {
                 let mut seen: HashSet<&Addr> = HashSet::new();
                 for (addr, sompi) in &tx.outputs {
-                    if wallet.contains(addr) {
+                    if wallet.contains(addr) || change.contains(addr) {
                         continue;
                     }
                     let r = paid.entry(addr.clone()).or_insert_with(|| Recipient {
@@ -428,6 +468,52 @@ mod tests {
             ]
         );
         assert_eq!((p.total_sompi, p.day_sompi), (1000, 100));
+    }
+
+    /// What Miningcore does on mainnet: one miner, new change address each time.
+    #[test]
+    fn change_to_brand_new_addresses_is_not_a_miner() {
+        let names: Vec<String> = (0..50).map(|i| format!("c{i}")).collect();
+        let mut list: Vec<Tx> = names
+            .iter()
+            .enumerate()
+            .map(|(i, c)| tx(NOW - i as i64, &["pool"], &[("m1", 18), (c, 19)]))
+            .collect();
+        // Change that was already spent next to the pool address.
+        list.push(tx(NOW - 60, &["c0", "pool"], &[("m1", 36), ("c50", 19)]));
+        // No change at all: the only output is a miner, even if paid once.
+        list.push(tx(NOW - 61, &["pool"], &[("m2", 7)]));
+        // Paid twice, once in the place of the change: a miner.
+        list.push(tx(NOW - 62, &["pool"], &[("m1", 1), ("m3", 2)]));
+        list.push(tx(NOW - 63, &["pool"], &[("m3", 2), ("c51", 19)]));
+        let out = analyse(&set(list), &[pool("pool", "acme (pool)")], NOW);
+        let p = &out[0];
+        let got: Vec<_> = p
+            .recipients
+            .iter()
+            .map(|r| (&*r.address, r.sompi, r.payments))
+            .collect();
+        assert_eq!(got, [("m1", 937, 52), ("m2", 7, 1), ("m3", 4, 2)]);
+        assert_eq!((p.total_sompi, p.day_sompi), (948, 948));
+    }
+
+    #[test]
+    fn miners_paid_once_stay_when_the_pool_reuses_its_change_address() {
+        let mut list: Vec<Tx> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|m| {
+                tx(
+                    NOW,
+                    &["pool", "change"],
+                    &[("change", 5), ("m1", 10), (m, 1)],
+                )
+            })
+            .collect();
+        // Too few lookalikes to call them change.
+        list.push(tx(NOW, &["pool"], &[("m1", 10), ("e", 1)]));
+        list.push(tx(NOW, &["pool"], &[("m1", 10), ("f", 1)]));
+        let out = analyse(&set(list), &[pool("pool", "acme (pool)")], NOW);
+        assert_eq!(out[0].recipients.len(), 7);
     }
 
     #[test]
